@@ -1,4 +1,5 @@
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
@@ -7,7 +8,9 @@ import numpy as np
 import numpy.typing as npt
 
 if TYPE_CHECKING:
+    from boiling_data.bubbleml import HDF5CompressConfig
     from boiling_data.flashx.checks import Issue
+    from boiling_data.quantization import QuantizeConfig
 
 FloatArray = npt.NDArray[np.float64]
 
@@ -273,15 +276,27 @@ class BoilingSimulation:
         return read_flashx(directory, mirror_symmetric=mirror_symmetric)
 
     @classmethod
-    def from_bubbleml(cls, path: str | os.PathLike[str]) -> "BoilingSimulation":
+    def from_bubbleml(
+        cls,
+        path: str | os.PathLike[str],
+        field_names: Iterable[str] | None = None,
+        frames: slice = slice(None),
+    ) -> "BoilingSimulation":
+        """See read_bubbleml, which decodes quantized files."""
         from boiling_data.bubbleml import read_bubbleml
 
-        return read_bubbleml(path)
+        return read_bubbleml(path, field_names, frames)
 
-    def to_bubbleml(self, path: str | os.PathLike[str]) -> Path:
+    def to_bubbleml(
+        self,
+        path: str | os.PathLike[str],
+        quantize: "QuantizeConfig | None" = None,
+        compress: "HDF5CompressConfig | None" = None,
+    ) -> Path:
+        """See write_bubbleml."""
         from boiling_data.bubbleml import write_bubbleml
 
-        return write_bubbleml(self, path)
+        return write_bubbleml(self, path, quantize, compress)
 
     def check(self) -> list["Issue"]:
         """Problems found in the fields and parameters; see
