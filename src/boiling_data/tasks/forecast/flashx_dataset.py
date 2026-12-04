@@ -2,15 +2,23 @@ import bisect
 import itertools
 import os
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import torch
 from torch.utils.data import Dataset
 
-from boiling_data.bubbleml import read_bubbleml, read_bubbleml_num_timesteps
+from boiling_data.bubbleml import (
+    read_bubbleml,
+    read_bubbleml_num_timesteps,
+    read_bubbleml_parameters,
+    read_bubbleml_quantize_config,
+    read_bubbleml_quantized,
+)
 from boiling_data.flashx.batch import FlashXSample, require_non_empty_sequence
 from boiling_data.frozen import freeze
+from boiling_data.quantization import QuantizedField
 from boiling_data.tasks.forecast.flashx_batch import FlashXForecastSample
 
 type Window = tuple[dict[str, torch.Tensor], dict[str, Any]]
@@ -119,9 +127,50 @@ class FlashXForecastDataset(_FlashXForecastWindows):
         return fields, simulation.parameters.to_dict()
 
 
+@dataclass(frozen=True)
+class _QuantizedFrames:
+    """A field's 16-bit levels, and the lows and steps of its blocks in the dtype it
+    decodes to. Indexing frames decodes them, as indexing a tensor of values would
+    give them."""
+
+    levels: torch.Tensor
+    low: torch.Tensor
+    step: torch.Tensor
+    block_size: int
+
+    @classmethod
+    def of(
+        cls, field: QuantizedField, block_size: int, dtype: torch.dtype
+    ) -> "_QuantizedFrames":
+        low, step = (
+            torch.from_numpy(values).to(dtype) for values in (field.low, field.step)
+        )
+        return cls(torch.from_numpy(field.levels), low, step, block_size)
+
+    @property
+    def nbytes(self) -> int:
+        return sum(tensor.nbytes for tensor in (self.levels, self.low, self.step))
+
+    def __getitem__(self, frames: slice) -> torch.Tensor:
+        levels = self.levels[frames]
+        height, width = levels.shape[1:]
+        low, step = (
+            values[frames]
+            .repeat_interleave(self.block_size, dim=1)
+            .repeat_interleave(self.block_size, dim=2)[:, :height, :width]
+            for values in (self.low, self.step)
+        )
+        return torch.addcmul(low, levels.to(low.dtype), step)
+
+
+type LoadedFile = tuple[dict[str, torch.Tensor | _QuantizedFrames], dict[str, Any]]
+
+
 class FlashXInMemoryForecastDataset(_FlashXForecastWindows):
     """The same windows as FlashXForecastDataset, but every file is loaded into CPU
-    memory once, when the dataset is built."""
+    memory once, when the dataset is built. keep_quantized: a quantized file keeps
+    its 16-bit levels in memory, about half the bytes of float32, and each window is
+    decoded as it is read; files that hold values load as values either way."""
 
     def __init__(
         self,
@@ -133,6 +182,7 @@ class FlashXInMemoryForecastDataset(_FlashXForecastWindows):
         stride: int = 1,
         unroll_steps: int = 1,
         dtype: torch.dtype = torch.float32,
+        keep_quantized: bool = False,
     ) -> None:
         super().__init__(
             paths,
@@ -144,17 +194,42 @@ class FlashXInMemoryForecastDataset(_FlashXForecastWindows):
             unroll_steps,
             dtype,
         )
-        self._loaded: dict[int, Window] = {
+        self.keep_quantized = keep_quantized
+        self._loaded: dict[int, LoadedFile] = {
             file_index: self._load(path)
             for file_index, path in enumerate(self.paths)
             if self._windows_per_file[file_index] > 0
         }
 
-    def _load(self, path: Path) -> Window:
+    @property
+    def loaded_bytes(self) -> int:
+        """The memory the loaded fields take."""
+        return sum(
+            data.nbytes
+            for fields, _ in self._loaded.values()
+            for data in fields.values()
+        )
+
+    def _load(self, path: Path) -> LoadedFile:
+        if self.keep_quantized and read_bubbleml_quantize_config(path) is not None:
+            return self._load_levels(path)
+        return self._load_values(path)
+
+    def _load_levels(self, path: Path) -> LoadedFile:
+        quantize, stored = read_bubbleml_quantized(
+            path, self.field_names, frames=slice(self.start_frame, None)
+        )
+        fields: dict[str, torch.Tensor | _QuantizedFrames] = {
+            name: _QuantizedFrames.of(field, quantize.block_size, self.dtype)
+            for name, field in stored.items()
+        }
+        return fields, freeze(read_bubbleml_parameters(path).to_dict())
+
+    def _load_values(self, path: Path) -> LoadedFile:
         simulation = read_bubbleml(
             path, field_names=self.field_names, frames=slice(self.start_frame, None)
         )
-        fields = {
+        fields: dict[str, torch.Tensor | _QuantizedFrames] = {
             name: torch.from_numpy(field.data).to(self.dtype)
             for name, field in simulation.fields.items()
         }

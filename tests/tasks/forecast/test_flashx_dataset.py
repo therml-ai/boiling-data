@@ -7,9 +7,10 @@ import torch
 from torch.utils.data import DataLoader
 
 from boiling_data.boiling_data import BoilingSimulation, Field, SimulationParameters
-from boiling_data.bubbleml import read_bubbleml
+from boiling_data.bubbleml import HDF5CompressConfig, read_bubbleml
 from boiling_data.flashx.batch import FlashXBatch, FlashXSample
 from boiling_data.frozen import freeze
+from boiling_data.quantization import LEVELS, QuantizeConfig
 from boiling_data.tasks.forecast import flashx_dataset
 from boiling_data.tasks.forecast.flashx_batch import flashx_collater
 from boiling_data.tasks.forecast.flashx_dataset import (
@@ -450,3 +451,90 @@ def test_a_push_forward_step_lines_up_with_the_target(ten_frames: Path) -> None:
         prediction.fields["temperature"],
         target.tail_time_window(1).fields["temperature"],
     )
+
+
+@pytest.mark.parametrize(
+    "dataset_class", [FlashXForecastDataset, FlashXInMemoryForecastDataset]
+)
+def test_quantized_compressed_files_read_like_the_originals(
+    bubbleml_path: Path,
+    tmp_path: Path,
+    dataset_class: type[FlashXForecastDataset],
+) -> None:
+    case = read_bubbleml(bubbleml_path)
+    copy = case.to_bubbleml(
+        tmp_path / "16-bit.hdf5", QuantizeConfig(), HDF5CompressConfig()
+    )
+    original = dataset_class([bubbleml_path], FIELD_NAMES, 1, 1)
+    quantized = dataset_class([copy], FIELD_NAMES, 1, 1)
+    assert len(quantized) == len(original)
+    for index in range(len(original)):
+        for expected, actual in zip(original[index], quantized[index], strict=True):
+            assert actual.config == expected.config
+            for name in FIELD_NAMES:
+                data = case.field(name).data
+                # no block's step is coarser than a single range for the whole
+                # field gives, and the samples are rounded to float32
+                half_step = (data.max() - data.min()) / LEVELS / 2
+                rounding = 2 * np.finfo(np.float32).eps * np.abs(data).max()
+                torch.testing.assert_close(
+                    actual.fields[name],
+                    expected.fields[name],
+                    rtol=0,
+                    atol=half_step + rounding,
+                )
+
+
+@pytest.fixture
+def quantized_copy(bubbleml_path: Path, tmp_path: Path) -> Path:
+    """The test case as 16-bit levels in blocks of 8 cells, which cut short the
+    blocks at the high edges of the face fields."""
+    case = read_bubbleml(bubbleml_path)
+    return case.to_bubbleml(tmp_path / "16-bit.hdf5", QuantizeConfig(block_size=8))
+
+
+@pytest.mark.parametrize(
+    ("input_timesteps", "target_timesteps", "start_frame"),
+    [(1, 1, 0), (2, 1, 0), (1, 1, 1)],
+)
+def test_kept_levels_decode_to_the_items_decoded_on_load(
+    quantized_copy: Path,
+    input_timesteps: int,
+    target_timesteps: int,
+    start_frame: int,
+) -> None:
+    arguments = (
+        [quantized_copy],
+        FIELD_NAMES,
+        input_timesteps,
+        target_timesteps,
+        start_frame,
+    )
+    decoded_on_load = FlashXInMemoryForecastDataset(*arguments)
+    kept = FlashXInMemoryForecastDataset(*arguments, keep_quantized=True)
+    assert len(kept) == len(decoded_on_load)
+    for index in range(len(kept)):
+        for expected, actual in zip(decoded_on_load[index], kept[index], strict=True):
+            assert actual.config == expected.config
+            for name in FIELD_NAMES:
+                torch.testing.assert_close(actual.fields[name], expected.fields[name])
+
+
+def test_keeping_levels_takes_about_half_the_memory_of_float32(
+    quantized_copy: Path,
+) -> None:
+    arguments = ([quantized_copy], FIELD_NAMES, 1, 1)
+    decoded_on_load = FlashXInMemoryForecastDataset(*arguments)
+    kept = FlashXInMemoryForecastDataset(*arguments, keep_quantized=True)
+    assert kept.loaded_bytes < 0.6 * decoded_on_load.loaded_bytes
+
+
+def test_files_holding_values_load_as_values_either_way(bubbleml_path: Path) -> None:
+    arguments = ([bubbleml_path], FIELD_NAMES, 1, 1)
+    loaded = FlashXInMemoryForecastDataset(*arguments)
+    kept = FlashXInMemoryForecastDataset(*arguments, keep_quantized=True)
+    assert kept.loaded_bytes == loaded.loaded_bytes
+    for name in FIELD_NAMES:
+        torch.testing.assert_close(
+            kept[0][0].fields[name], loaded[0][0].fields[name], rtol=0, atol=0
+        )

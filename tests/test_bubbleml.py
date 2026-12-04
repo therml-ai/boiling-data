@@ -1,6 +1,8 @@
 import json
 import shutil
+from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 import h5py
 import numpy as np
@@ -8,14 +10,21 @@ import pytest
 
 from boiling_data.boiling_data import BoilingSimulation, Field
 from boiling_data.bubbleml import (
+    COMPRESS_ATTRIBUTE,
     PARAMETERS_ATTRIBUTE,
+    QUANTIZATION_RANGES,
+    QUANTIZE_ATTRIBUTE,
     UNITS_ATTRIBUTE,
+    HDF5CompressConfig,
     read_bubbleml,
     read_bubbleml_field_names,
     read_bubbleml_num_timesteps,
+    read_bubbleml_quantize_config,
+    read_bubbleml_quantized,
     read_bubbleml_units,
     write_bubbleml,
 )
+from boiling_data.quantization import LEVELS, QuantizeConfig, quantize
 
 NUM_FRAMES, HEIGHT, WIDTH = 3, 288, 96
 GRID_DATASETS = {"time", "x_centers", "y_centers", "x_faces", "y_faces"}
@@ -89,6 +98,24 @@ def test_methods_on_the_simulation(bubbleml_path: Path, tmp_path: Path) -> None:
     case = BoilingSimulation.from_bubbleml(bubbleml_path)
     restored = BoilingSimulation.from_bubbleml(case.to_bubbleml(tmp_path / "case.hdf5"))
     np.testing.assert_array_equal(restored.field("dfun").data, case.field("dfun").data)
+
+
+def test_methods_on_the_simulation_quantize_compress_and_select(
+    bubbleml_path: Path, tmp_path: Path
+) -> None:
+    case = BoilingSimulation.from_bubbleml(bubbleml_path)
+    path = case.to_bubbleml(
+        tmp_path / "case.hdf5", QuantizeConfig(), HDF5CompressConfig()
+    )
+    with h5py.File(path, "r") as handle:
+        assert {QUANTIZE_ATTRIBUTE, COMPRESS_ATTRIBUTE} <= set(handle.attrs)
+    window = BoilingSimulation.from_bubbleml(path, ["dfun"], frames=slice(1, 3))
+    assert set(window.fields) == {"dfun"}
+    np.testing.assert_array_equal(window.time, case.time[1:3])
+    dfun = case.field("dfun").data[1:3]
+    coarsest_step = (dfun.max() - dfun.min()) / LEVELS
+    error = np.abs(window.field("dfun").data - dfun)
+    assert error.max() <= coarsest_step / 2 * (1 + 1e-9)
 
 
 def test_older_file_reads_parameters_from_a_sidecar_json(
@@ -192,3 +219,120 @@ def test_files_without_units_read_as_empty(
     with h5py.File(path, "r+") as handle:
         del handle.attrs[UNITS_ATTRIBUTE]
     assert read_bubbleml_units(path) == {}
+
+
+def test_quantized_fields_read_back_within_half_a_step(
+    bubbleml_case: BoilingSimulation, tmp_path: Path
+) -> None:
+    path = write_bubbleml(bubbleml_case, tmp_path / "case.hdf5", QuantizeConfig())
+    restored = read_bubbleml(path)
+    np.testing.assert_array_equal(restored.time, bubbleml_case.time)
+    for name, field in bubbleml_case.fields.items():
+        # no block's step is coarser than a single range for the whole field gives
+        coarsest_step = (field.data.max() - field.data.min()) / LEVELS
+        error = np.abs(restored.field(name).data - field.data)
+        assert error.max() <= coarsest_step / 2 * (1 + 1e-9)
+        np.testing.assert_array_equal(restored.field(name).grid_x, field.grid_x)
+
+
+def test_a_quantized_file_keeps_levels_block_ranges_and_its_config(
+    bubbleml_case: BoilingSimulation, tmp_path: Path
+) -> None:
+    config = QuantizeConfig(block_size=8)
+    path = write_bubbleml(bubbleml_case, tmp_path / "case.hdf5", quantize=config)
+    with h5py.File(path, "r") as handle:
+        assert json.loads(handle.attrs[QUANTIZE_ATTRIBUTE]) == asdict(config)
+        assert COMPRESS_ATTRIBUTE not in handle.attrs
+        assert handle["velfacex"].dtype == np.uint16
+        # 97 face columns leave the last column of blocks cut short
+        low = handle[QUANTIZATION_RANGES]["velfacex"]["low"]
+        assert low.shape == (NUM_FRAMES, HEIGHT // 8, 13)
+    assert sorted(read_bubbleml_field_names(path)) == sorted(bubbleml_case.fields)
+    assert read_bubbleml_num_timesteps(path) == NUM_FRAMES
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        HDF5CompressConfig(level=6),
+        HDF5CompressConfig(compression="lzf", shuffle=False, chunk_frames=2),
+    ],
+    ids=["gzip", "lzf"],
+)
+def test_compressed_fields_read_back_exactly(
+    bubbleml_case: BoilingSimulation, tmp_path: Path, config: HDF5CompressConfig
+) -> None:
+    path = write_bubbleml(bubbleml_case, tmp_path / "case.hdf5", compress=config)
+    with h5py.File(path, "r") as handle:
+        assert json.loads(handle.attrs[COMPRESS_ATTRIBUTE]) == asdict(config)
+        assert handle["temperature"].compression == config.compression
+        assert handle["temperature"].chunks == (config.chunk_frames, HEIGHT, WIDTH)
+    restored = read_bubbleml(path)
+    for name, field in bubbleml_case.fields.items():
+        np.testing.assert_array_equal(restored.field(name).data, field.data)
+
+
+def test_quantizing_and_compressing_shrink_the_file(
+    bubbleml_case: BoilingSimulation, tmp_path: Path
+) -> None:
+    plain = write_bubbleml(bubbleml_case, tmp_path / "plain.hdf5")
+    quantized = write_bubbleml(
+        bubbleml_case, tmp_path / "16-bit.hdf5", QuantizeConfig()
+    )
+    both = write_bubbleml(
+        bubbleml_case, tmp_path / "both.hdf5", QuantizeConfig(), HDF5CompressConfig()
+    )
+    plain_size, quantized_size, both_size = (
+        path.stat().st_size for path in (plain, quantized, both)
+    )
+    # the sample's float64 values take four times the bytes of 16-bit levels
+    assert quantized_size < plain_size / 3
+    assert both_size < quantized_size
+
+
+def test_a_window_of_a_quantized_file_matches_reading_all_of_it(
+    bubbleml_case: BoilingSimulation, tmp_path: Path
+) -> None:
+    path = write_bubbleml(
+        bubbleml_case, tmp_path / "case.hdf5", QuantizeConfig(), HDF5CompressConfig()
+    )
+    window = read_bubbleml(path, field_names=["velx"], frames=slice(1, 3))
+    every_frame = read_bubbleml(path).field("velx").data
+    np.testing.assert_array_equal(window.field("velx").data, every_frame[1:3])
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"compression": "zstd"}, "unknown compression"),
+        ({"compression": "lzf", "level": 4}, "lzf has no"),
+        ({"level": 10}, "0 to 9"),
+        ({"chunk_frames": 0}, "positive"),
+    ],
+)
+def test_invalid_compress_configs_are_refused(
+    options: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        HDF5CompressConfig(**options)
+
+
+def test_quantized_levels_and_ranges_are_read_as_stored(
+    bubbleml_case: BoilingSimulation, tmp_path: Path
+) -> None:
+    config = QuantizeConfig(block_size=8)
+    path = write_bubbleml(bubbleml_case, tmp_path / "case.hdf5", config)
+    assert read_bubbleml_quantize_config(path) == config
+    stored_config, stored = read_bubbleml_quantized(path, ["velfacex"], slice(1, 3))
+    assert stored_config == config
+    assert set(stored) == {"velfacex"}
+    expected = quantize(bubbleml_case.field("velfacex").data[1:3], config)
+    np.testing.assert_array_equal(stored["velfacex"].levels, expected.levels)
+    np.testing.assert_array_equal(stored["velfacex"].low, expected.low)
+    np.testing.assert_array_equal(stored["velfacex"].step, expected.step)
+
+
+def test_a_file_holding_values_has_no_levels_to_read(bubbleml_path: Path) -> None:
+    assert read_bubbleml_quantize_config(bubbleml_path) is None
+    with pytest.raises(ValueError, match="not quantized"):
+        read_bubbleml_quantized(bubbleml_path)
