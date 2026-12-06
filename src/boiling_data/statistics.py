@@ -28,6 +28,9 @@ class RunningStatistics:
     maximum: float = -np.inf
 
     def update(self, values: FloatArray) -> None:
+        # float32 fields are summed in float64, which keeps the digits a float32 sum
+        # of millions of values would round away
+        values = values.astype(np.float64, copy=False)
         chunk_count = values.size
         if chunk_count == 0:
             return
@@ -57,13 +60,19 @@ class RunningStatistics:
         }
 
 
+SDF_FIELD = "dfun"
+
+
 def field_statistics(
     paths: Sequence[str | os.PathLike[str]],
     field_names: Sequence[str],
     frames_per_read: int,
+    sdf_clip_cells: float | None = None,
 ) -> dict[str, dict[str, float]]:
     """Statistics of every named field over all frames and grid points of all
-    files, reading frames_per_read frames of one field at a time to bound memory."""
+    files, reading frames_per_read frames of one field at a time to bound memory.
+    With sdf_clip_cells, the sdf is clipped to that many of each file's x cells
+    either side of the interface as it is read, as a model reading it clipped does."""
     statistics = {name: RunningStatistics() for name in field_names}
     for path in paths:
         num_timesteps = read_bubbleml_num_timesteps(path)
@@ -72,7 +81,11 @@ def field_statistics(
                 simulation = read_bubbleml(
                     path, [name], frames=slice(start, start + frames_per_read)
                 )
-                statistics[name].update(simulation.field(name).data)
+                data = simulation.field(name).data
+                if name == SDF_FIELD and sdf_clip_cells is not None:
+                    width = sdf_clip_cells * simulation.dx(name)
+                    data = np.clip(data, -width, width)
+                statistics[name].update(data)
     return {name: field.record() for name, field in statistics.items()}
 
 
@@ -98,11 +111,13 @@ def dataset_statistics(
     paths: Sequence[str | os.PathLike[str]],
     field_names: Sequence[str],
     frames_per_read: int,
+    sdf_clip_cells: float | None = None,
 ) -> dict[str, Any]:
     """The field statistics under "fields" and the config statistics under
-    "config", the record a normalizer reads."""
+    "config", the record a normalizer reads. See field_statistics for
+    sdf_clip_cells."""
     return {
-        "fields": field_statistics(paths, field_names, frames_per_read),
+        "fields": field_statistics(paths, field_names, frames_per_read, sdf_clip_cells),
         "config": bubbleml_config_statistics(paths),
     }
 

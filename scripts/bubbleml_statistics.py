@@ -5,7 +5,9 @@ config's own groups and key names, under "config".
 
 The files are either given directly, or are the train cases of a split directory made
 by scripts/split_dataset.py, whose statistics.json they are written to by default.
-Without --fields, the statistics cover every field all the files store."""
+Without --fields, the statistics cover every field all the files store. With
+--clip-sdf-cells, the sdf (dfun) is clipped to that many cells either side of the
+interface as it is read, for a model that reads it clipped."""
 
 import argparse
 import json
@@ -39,6 +41,11 @@ def parse_args() -> argparse.Namespace:
         "--output",
         type=Path,
         help="JSON file to write; with --split-dir, its statistics.json by default",
+    )
+    parser.add_argument(
+        "--clip-sdf-cells",
+        type=float,
+        help="clip dfun to this many x cells either side of the interface as it is read",
     )
     parser.add_argument(
         "--frames-per-read",
@@ -94,7 +101,7 @@ def main() -> None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     write_json(
         args.output,
-        dataset_statistics(paths, fields, args.frames_per_read),
+        dataset_statistics(paths, fields, args.frames_per_read, args.clip_sdf_cells),
     )
     print(f"statistics of {fields} over {len(paths)} files -> {args.output}")
 

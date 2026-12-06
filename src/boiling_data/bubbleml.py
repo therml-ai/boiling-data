@@ -219,8 +219,9 @@ def read_bubbleml(
     frames: slice = slice(None),
 ) -> BoilingSimulation:
     """field_names and frames select what is read from disk, so a window of a
-    large case can be loaded without reading all of it. Quantized fields are
-    decoded."""
+    large case can be loaded without reading all of it. Fields keep the dtype they
+    are stored in, and quantized fields decode to float32; analysis that needs
+    float64 casts them, as with BoilingSimulation.astype."""
     path = Path(path)
     fields = {}
     with h5py.File(path, "r") as handle:
@@ -323,7 +324,7 @@ def _read_field(
     handle: h5py.File, name: str, frames: slice, quantize: QuantizeConfig | None
 ) -> FloatArray:
     if quantize is None:
-        data: FloatArray = handle[name][frames].astype(np.float64)
+        data: FloatArray = handle[name][frames]
         return data
     return quantization.dequantize(
         _read_quantized_field(handle, name, frames), quantize

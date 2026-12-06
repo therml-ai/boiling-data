@@ -228,10 +228,13 @@ def test_quantized_fields_read_back_within_half_a_step(
     restored = read_bubbleml(path)
     np.testing.assert_array_equal(restored.time, bubbleml_case.time)
     for name, field in bubbleml_case.fields.items():
-        # no block's step is coarser than a single range for the whole field gives
+        assert restored.field(name).data.dtype == np.float32
+        # no block's step is coarser than a single range for the whole field gives,
+        # and decoding in float32 rounds by a couple of float32 spacings
         coarsest_step = (field.data.max() - field.data.min()) / LEVELS
+        rounding = 2 * np.finfo(np.float32).eps * np.abs(field.data).max()
         error = np.abs(restored.field(name).data - field.data)
-        assert error.max() <= coarsest_step / 2 * (1 + 1e-9)
+        assert error.max() <= coarsest_step / 2 * (1 + 1e-9) + rounding
         np.testing.assert_array_equal(restored.field(name).grid_x, field.grid_x)
 
 
@@ -336,3 +339,51 @@ def test_a_file_holding_values_has_no_levels_to_read(bubbleml_path: Path) -> Non
     assert read_bubbleml_quantize_config(bubbleml_path) is None
     with pytest.raises(ValueError, match="not quantized"):
         read_bubbleml_quantized(bubbleml_path)
+
+
+def test_a_float32_file_reads_back_its_stored_values(
+    clipped_sdf_path: Path, clipped_sdf_case: BoilingSimulation
+) -> None:
+    assert set(clipped_sdf_case.fields) == {"dfun", "temperature", "velx", "vely"}
+    with h5py.File(clipped_sdf_path, "r") as handle:
+        for name, field in clipped_sdf_case.fields.items():
+            stored = handle[name][()]
+            assert stored.dtype == np.float32
+            assert field.data.dtype == np.float32
+            np.testing.assert_array_equal(field.data, stored)
+
+
+def test_a_float64_file_reads_back_as_float64(bubbleml_case: BoilingSimulation) -> None:
+    for field in bubbleml_case.fields.values():
+        assert field.data.dtype == np.float64
+
+
+def test_a_quantized_clipped_sdf_keeps_its_clipped_cells(
+    clipped_sdf_case: BoilingSimulation, tmp_path: Path
+) -> None:
+    path = clipped_sdf_case.to_bubbleml(tmp_path / "16-bit.hdf5", QuantizeConfig())
+    original = clipped_sdf_case.field("dfun").data
+    decoded = read_bubbleml(path, ["dfun"]).field("dfun").data
+    liquid, vapor = original == -1.0, original == 1.0
+    # -1 is the low of every block holding liquid, so liquid cells are level 0
+    np.testing.assert_array_equal(decoded[liquid], -1.0)
+    # vapor cells are their block's high, decoded in float32 as low + LEVELS * step,
+    # which can round off by a few float32 ulps
+    rounding = 4 * float(np.finfo(np.float32).eps)
+    np.testing.assert_allclose(decoded[vapor], 1.0, rtol=0, atol=rounding)
+
+
+def test_quantizing_a_float32_file_about_halves_it(
+    clipped_sdf_path: Path, clipped_sdf_case: BoilingSimulation, tmp_path: Path
+) -> None:
+    quantized = clipped_sdf_case.to_bubbleml(tmp_path / "16-bit.hdf5", QuantizeConfig())
+    compressed = clipped_sdf_case.to_bubbleml(
+        tmp_path / "16-bit-gzip.hdf5", QuantizeConfig(), HDF5CompressConfig()
+    )
+    float32_size, quantized_size, compressed_size = (
+        path.stat().st_size for path in (clipped_sdf_path, quantized, compressed)
+    )
+    # 16-bit levels take half the bytes of float32, and a float64 low and step
+    # for each 16 x 16 block add under 2% of the float32 bytes
+    assert quantized_size < 0.55 * float32_size
+    assert compressed_size < quantized_size

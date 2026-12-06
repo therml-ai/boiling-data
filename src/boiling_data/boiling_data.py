@@ -1,6 +1,6 @@
 import os
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
@@ -12,7 +12,8 @@ if TYPE_CHECKING:
     from boiling_data.flashx.checks import Issue
     from boiling_data.quantization import QuantizeConfig
 
-FloatArray = npt.NDArray[np.float64]
+# float32 or float64: fields are read in the precision their files store them in
+FloatArray = npt.NDArray[np.floating[Any]]
 
 BOUNDARY_SIDES = ("left", "right", "top", "bottom")
 # Flash-X's runtime parameter for each side's boundary type, stored as its "type"
@@ -249,6 +250,15 @@ class BoilingSimulation:
     @property
     def num_timesteps(self) -> int:
         return len(self.time)
+
+    def astype(self, dtype: npt.DTypeLike) -> "BoilingSimulation":
+        """The simulation with every field's data cast to dtype, such as float64 for
+        analysis of fields stored as float32."""
+        fields = {
+            name: replace(boiling_field, data=boiling_field.data.astype(dtype))
+            for name, boiling_field in self.fields.items()
+        }
+        return replace(self, fields=fields)
 
     def field(self, name: str) -> Field:
         return self.fields[name]

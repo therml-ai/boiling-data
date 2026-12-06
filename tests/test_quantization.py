@@ -22,8 +22,25 @@ def test_cells_decode_within_half_of_their_blocks_step() -> None:
     data = _random_field((5, 8, 6)) * np.arange(1, 6)[:, None, None]
     quantized = quantize(data, BLOCKS_OF_FOUR)
     step = cell_values(quantized.step, 4, (8, 6))
-    error = np.abs(dequantize(quantized, BLOCKS_OF_FOUR) - data)
+    # float64 decodes without rounding, so the error is the quantizer's alone
+    error = np.abs(dequantize(quantized, BLOCKS_OF_FOUR, np.float64) - data)
     assert np.all(error <= step / 2 * (1 + 1e-9))
+
+
+def test_levels_decode_to_float32_by_default() -> None:
+    data = _random_field((5, 8, 6)) * np.arange(1, 6)[:, None, None]
+    quantized = quantize(data, BLOCKS_OF_FOUR)
+    decoded = dequantize(quantized, BLOCKS_OF_FOUR)
+    assert decoded.dtype == np.float32
+    # low + level * step rounds the low, the step, their product and their sum
+    # to float32, each by at most half of float32's spacing at the field's scale
+    rounding = 2 * np.finfo(np.float32).eps * np.abs(data).max()
+    np.testing.assert_allclose(
+        decoded,
+        dequantize(quantized, BLOCKS_OF_FOUR, np.float64),
+        rtol=0,
+        atol=rounding,
+    )
 
 
 def test_levels_span_every_block() -> None:
@@ -36,7 +53,7 @@ def test_levels_span_every_block() -> None:
 
 def test_each_blocks_extremes_decode_to_themselves() -> None:
     data = _random_field((2, 8, 8))
-    decoded = dequantize(quantize(data, BLOCKS_OF_FOUR), BLOCKS_OF_FOUR)
+    decoded = dequantize(quantize(data, BLOCKS_OF_FOUR), BLOCKS_OF_FOUR, np.float64)
     original_low, original_high = block_extremes(data, 4)
     decoded_low, decoded_high = block_extremes(decoded, 4)
     np.testing.assert_array_equal(decoded_low, original_low)

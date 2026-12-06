@@ -173,3 +173,13 @@ def test_units_cover_the_physical_parameters_present_and_every_heater_one() -> N
         "physical": {"bulk_temp": "degC", "wall_temp_scale": "degC"},
         "heaters": {"wall_temp": "degC", "heat_flux": "W/m^2"},
     }
+
+
+def test_a_simulation_casts_every_field(clipped_sdf_case: BoilingSimulation) -> None:
+    cast = clipped_sdf_case.astype(np.float64)
+    assert cast.parameters == clipped_sdf_case.parameters
+    np.testing.assert_array_equal(cast.time, clipped_sdf_case.time)
+    for name, field in clipped_sdf_case.fields.items():
+        assert cast.field(name).data.dtype == np.float64
+        np.testing.assert_array_equal(cast.field(name).data, field.data)
+        np.testing.assert_array_equal(cast.field(name).grid_x, field.grid_x)

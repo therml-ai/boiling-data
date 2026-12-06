@@ -55,13 +55,22 @@ def quantize(data: npt.NDArray[Any], config: QuantizeConfig) -> QuantizedField:
     return QuantizedField(levels.astype(np.uint16), low, step)
 
 
-def dequantize(quantized: QuantizedField, config: QuantizeConfig) -> FloatArray:
+def dequantize(
+    quantized: QuantizedField,
+    config: QuantizeConfig,
+    dtype: npt.DTypeLike = np.float32,
+) -> FloatArray:
+    """The values the levels encode, computed in dtype. 16-bit levels are coarser
+    than float32's 24-bit significand, so float32 holds them; float64 decodes the
+    levels without rounding, as when checking the quantizer."""
     field_shape = quantized.levels.shape[1:]
     low, step = (
-        cell_values(values, config.block_size, field_shape)
+        cell_values(values.astype(dtype), config.block_size, field_shape)
         for values in (quantized.low, quantized.step)
     )
-    decoded: FloatArray = low + quantized.levels.astype(np.float64) * step
+    decoded: FloatArray = quantized.levels.astype(dtype)
+    decoded *= step
+    decoded += low
     return decoded
 
 

@@ -55,6 +55,38 @@ def test_field_statistics_cover_every_frame_of_every_file(
         assert statistics[name]["max"] == pytest.approx(data.max())
 
 
+def test_the_sdf_can_be_clipped_as_it_is_read(
+    bubbleml_path: Path, bubbleml_case: BoilingSimulation
+) -> None:
+    statistics = field_statistics(
+        [bubbleml_path], ["dfun", "temperature"], 64, sdf_clip_cells=2.0
+    )
+    width = 2.0 * bubbleml_case.dx("dfun")
+    sdf = bubbleml_case.field("dfun").data
+    assert (np.abs(sdf) > width).any()
+    clipped = np.clip(sdf, -width, width)
+    assert statistics["dfun"]["mean"] == pytest.approx(clipped.mean())
+    assert statistics["dfun"]["std"] == pytest.approx(clipped.std())
+    assert (statistics["dfun"]["min"], statistics["dfun"]["max"]) == pytest.approx(
+        (clipped.min(), clipped.max())
+    )
+    # only the sdf is clipped
+    temperature = bubbleml_case.field("temperature").data
+    assert statistics["temperature"]["mean"] == pytest.approx(temperature.mean())
+
+
+def test_float32_fields_are_summed_in_float64(
+    clipped_sdf_path: Path, clipped_sdf_case: BoilingSimulation
+) -> None:
+    statistics = field_statistics([clipped_sdf_path], ["temperature"], 64)
+    temperature = clipped_sdf_case.field("temperature").data
+    assert temperature.dtype == np.float32
+    exact = temperature.astype(np.float64)
+    # summed in float32, the sample's mean and std are off by about 1e-7
+    assert statistics["temperature"]["mean"] == pytest.approx(exact.mean(), rel=1e-12)
+    assert statistics["temperature"]["std"] == pytest.approx(exact.std(), rel=1e-12)
+
+
 def _config(stefan: float, wall_temp_fractions: list[float]) -> dict[str, Any]:
     return SimulationParameters(
         physical={"fluid": "FC-72", "bulk_temp": 58.0, "wall_temp_scale": 70.0},
