@@ -18,7 +18,7 @@ from boiling_data.bubbleml import (
 )
 from boiling_data.flashx.batch import FlashXSample, require_non_empty_sequence
 from boiling_data.frozen import freeze
-from boiling_data.quantization import QuantizedField
+from boiling_data.quantization import QuantizedField, block_rows
 from boiling_data.tasks.forecast.flashx_batch import FlashXForecastSample
 
 type Window = tuple[dict[str, torch.Tensor], dict[str, Any]]
@@ -152,15 +152,22 @@ class _QuantizedFrames:
         return sum(tensor.nbytes for tensor in (self.levels, self.low, self.step))
 
     def __getitem__(self, frames: slice) -> torch.Tensor:
-        levels = self.levels[frames]
-        height, width = levels.shape[1:]
+        decoded = self.levels[frames].to(self.low.dtype)
+        frames_count, height, width = decoded.shape
+        # as in quantization.dequantize, each block row broadcasts its lows and steps
+        # over its rows, rather than repeating them to every cell
         low, step = (
-            values[frames]
-            .repeat_interleave(self.block_size, dim=1)
-            .repeat_interleave(self.block_size, dim=2)[:, :height, :width]
+            values[frames].repeat_interleave(self.block_size, dim=2)[:, :, :width]
             for values in (self.low, self.step)
         )
-        return torch.addcmul(low, levels.to(low.dtype), step)
+        for run in block_rows(height, self.block_size):
+            cells = decoded[:, run.cells].view(
+                frames_count, run.count, run.height, width
+            )
+            torch.addcmul(
+                low[:, run.blocks, None], cells, step[:, run.blocks, None], out=cells
+            )
+        return decoded
 
 
 type LoadedFile = tuple[dict[str, torch.Tensor | _QuantizedFrames], dict[str, Any]]

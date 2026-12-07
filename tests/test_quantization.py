@@ -3,8 +3,10 @@ import pytest
 
 from boiling_data.quantization import (
     LEVELS,
+    BlockRows,
     QuantizeConfig,
     block_extremes,
+    block_rows,
     cell_values,
     dequantize,
     quantize,
@@ -41,6 +43,43 @@ def test_levels_decode_to_float32_by_default() -> None:
         rtol=0,
         atol=rounding,
     )
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_every_cell_decodes_to_its_blocks_low_plus_its_level_times_step(
+    dtype: type[np.floating],
+) -> None:
+    # 10 rows and 6 columns leave both the top block row and the right block column
+    # cut short
+    quantized = quantize(_random_field((3, 10, 6)), BLOCKS_OF_FOUR)
+    low, step = (
+        cell_values(values.astype(dtype), 4, (10, 6))
+        for values in (quantized.low, quantized.step)
+    )
+    expected = quantized.levels.astype(dtype) * step + low
+    decoded = dequantize(quantized, BLOCKS_OF_FOUR, dtype)
+    assert decoded.dtype == dtype
+    np.testing.assert_array_equal(decoded, expected)
+
+
+def test_no_frames_decode_to_no_frames() -> None:
+    quantized = quantize(_random_field((2, 10, 6)), BLOCKS_OF_FOUR)
+    empty = type(quantized)(quantized.levels[:0], quantized.low[:0], quantized.step[:0])
+    assert dequantize(empty, BLOCKS_OF_FOUR).shape == (0, 10, 6)
+
+
+@pytest.mark.parametrize(
+    ("height", "expected"),
+    [
+        (8, [BlockRows(0, 0, 2, 4)]),
+        (10, [BlockRows(0, 0, 2, 4), BlockRows(2, 8, 1, 2)]),
+        (3, [BlockRows(0, 0, 1, 3)]),
+    ],
+)
+def test_block_rows_are_whole_then_cut_short(
+    height: int, expected: list[BlockRows]
+) -> None:
+    assert block_rows(height, 4) == expected
 
 
 def test_levels_span_every_block() -> None:

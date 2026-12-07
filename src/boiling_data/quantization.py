@@ -55,6 +55,37 @@ def quantize(data: npt.NDArray[Any], config: QuantizeConfig) -> QuantizedField:
     return QuantizedField(levels.astype(np.uint16), low, step)
 
 
+@dataclass(frozen=True)
+class BlockRows:
+    """count block rows, each height cells tall, from block row first_block, whose
+    cells start at row first_row of the field."""
+
+    first_block: int
+    first_row: int
+    count: int
+    height: int
+
+    @property
+    def blocks(self) -> slice:
+        return slice(self.first_block, self.first_block + self.count)
+
+    @property
+    def cells(self) -> slice:
+        return slice(self.first_row, self.first_row + self.count * self.height)
+
+
+def block_rows(height: int, block_size: int) -> list[BlockRows]:
+    """The block rows of a field height cells tall: its whole block rows and, where
+    block_size does not divide height, the cut-short block row at its high edge."""
+    whole = height // block_size
+    runs = []
+    if whole > 0:
+        runs.append(BlockRows(0, 0, whole, block_size))
+    if height % block_size > 0:
+        runs.append(BlockRows(whole, whole * block_size, 1, height % block_size))
+    return runs
+
+
 def dequantize(
     quantized: QuantizedField,
     config: QuantizeConfig,
@@ -63,14 +94,19 @@ def dequantize(
     """The values the levels encode, computed in dtype. 16-bit levels are coarser
     than float32's 24-bit significand, so float32 holds them; float64 decodes the
     levels without rounding, as when checking the quantizer."""
-    field_shape = quantized.levels.shape[1:]
+    decoded: FloatArray = quantized.levels.astype(dtype)
+    frames, height, width = decoded.shape
+    # lows and steps are repeated along the width only, and each block row's rows
+    # broadcast over them: repeating them to every cell writes two more field-sized
+    # arrays, and broadcasting over whole blocks leaves inner loops a block wide
     low, step = (
-        cell_values(values.astype(dtype), config.block_size, field_shape)
+        np.repeat(values.astype(dtype), config.block_size, axis=2)[:, :, :width]
         for values in (quantized.low, quantized.step)
     )
-    decoded: FloatArray = quantized.levels.astype(dtype)
-    decoded *= step
-    decoded += low
+    for run in block_rows(height, config.block_size):
+        cells = decoded[:, run.cells].reshape(frames, run.count, run.height, width)
+        cells *= step[:, run.blocks, None]
+        cells += low[:, run.blocks, None]
     return decoded
 
 
