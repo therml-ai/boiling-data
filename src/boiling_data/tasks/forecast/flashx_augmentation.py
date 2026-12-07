@@ -77,6 +77,7 @@ class FlipAugmentation(nn.Module):
         self.flip_probability = flip_probability
         self.generator = generator
 
+    @torch.no_grad()
     def forward(self, batch: FlashXForecastBatch) -> FlashXForecastBatch:
         if not self.training:
             return batch

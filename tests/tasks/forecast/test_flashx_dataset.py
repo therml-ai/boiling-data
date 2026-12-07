@@ -4,16 +4,23 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import BatchSampler, DataLoader, SequentialSampler
 
 from boiling_data.boiling_data import BoilingSimulation, Field, SimulationParameters
 from boiling_data.bubbleml import HDF5CompressConfig, read_bubbleml
-from boiling_data.flashx.batch import FlashXBatch, FlashXSample
+from boiling_data.flashx.batch import ConfigKeys, FlashXBatch, FlashXSample
 from boiling_data.frozen import freeze
 from boiling_data.quantization import LEVELS, QuantizeConfig
 from boiling_data.tasks.forecast import flashx_dataset
-from boiling_data.tasks.forecast.flashx_batch import flashx_collater
+from boiling_data.tasks.forecast.flashx_batch import (
+    FlashXForecastBatch,
+    Frames,
+    QuantizedForecastBatch,
+    QuantizedFrames,
+    flashx_collater,
+)
 from boiling_data.tasks.forecast.flashx_dataset import (
+    FlashXForecastBatches,
     FlashXForecastDataset,
     FlashXInMemoryForecastDataset,
 )
@@ -538,3 +545,218 @@ def test_files_holding_values_load_as_values_either_way(bubbleml_path: Path) -> 
         torch.testing.assert_close(
             kept[0][0].fields[name], loaded[0][0].fields[name], rtol=0, atol=0
         )
+
+
+ALL_FIELD_NAMES = ["temperature", "dfun", "velfacex", "velfacey"]
+CONFIG_KEYS = {"non_dimensional": ["stefan", "prandtl"]}
+
+
+def _assert_batches_equal(
+    actual: FlashXForecastBatch, expected: FlashXForecastBatch
+) -> None:
+    for actual_windows, expected_windows in (
+        (actual.input, expected.input),
+        (actual.target, expected.target),
+    ):
+        assert actual_windows.fields.keys() == expected_windows.fields.keys()
+        for name, tensor in expected_windows.fields.items():
+            torch.testing.assert_close(
+                actual_windows.fields[name], tensor, rtol=0, atol=0
+            )
+        assert actual_windows.configs == expected_windows.configs
+        if expected_windows.config_keys:
+            torch.testing.assert_close(
+                actual_windows.config_tensor(), expected_windows.config_tensor()
+            )
+
+
+type AnyForecastDataset = FlashXForecastDataset | FlashXInMemoryForecastDataset
+
+
+def _collated(
+    dataset: AnyForecastDataset, indices: list[int], config_keys: ConfigKeys | None
+) -> FlashXForecastBatch:
+    return flashx_collater([dataset[index] for index in indices], config_keys)
+
+
+def _dataset_from(
+    source: str, bubbleml_path: Path, quantized_copy: Path
+) -> AnyForecastDataset:
+    if source == "disk":
+        return FlashXForecastDataset([bubbleml_path], ALL_FIELD_NAMES, 1, 1)
+    if source == "in memory":
+        return FlashXInMemoryForecastDataset([bubbleml_path], ALL_FIELD_NAMES, 1, 1)
+    # velfacey's 289 rows leave a cut-short block row
+    return FlashXInMemoryForecastDataset(
+        [quantized_copy], ALL_FIELD_NAMES, 1, 1, keep_quantized=True
+    )
+
+
+@pytest.mark.parametrize("source", ["disk", "in memory", "kept quantized"])
+def test_a_batch_holds_the_items_flashx_collater_collates(
+    bubbleml_path: Path, quantized_copy: Path, source: str
+) -> None:
+    dataset = _dataset_from(source, bubbleml_path, quantized_copy)
+    _assert_batches_equal(
+        dataset.batch([1, 0], CONFIG_KEYS), _collated(dataset, [1, 0], CONFIG_KEYS)
+    )
+
+
+@pytest.mark.parametrize(
+    "dataset_class", [FlashXForecastDataset, FlashXInMemoryForecastDataset]
+)
+def test_a_batch_holds_strided_unrolled_windows(
+    ten_frames: Path,
+    dataset_class: type[FlashXForecastDataset] | type[FlashXInMemoryForecastDataset],
+) -> None:
+    dataset = dataset_class(
+        [ten_frames], ["temperature"], 2, 1, start_frame=1, stride=2, unroll_steps=3
+    )
+    indices = list(reversed(range(len(dataset))))
+    batch = dataset.batch(indices)
+    assert batch.target.fields["temperature"].shape[1] == 3
+    _assert_batches_equal(batch, _collated(dataset, indices, None))
+
+
+def test_a_batch_read_in_a_worker_is_in_shared_memory(
+    bubbleml_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dataset = _dataset([bubbleml_path])
+    in_main_process = dataset.batch([0, 1])
+    monkeypatch.setattr(flashx_dataset, "get_worker_info", lambda: object())
+    in_worker = dataset.batch([0, 1])
+    for batch, shared in ((in_main_process, False), (in_worker, True)):
+        for windows in (batch.input, batch.target):
+            assert all(
+                tensor.untyped_storage().is_shared() == shared
+                for tensor in windows.fields.values()
+            )
+    _assert_batches_equal(in_worker, in_main_process)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="pinning needs CUDA")
+def test_a_pinned_batch_is_not_copied_to_pin_it(bubbleml_path: Path) -> None:
+    batch = _dataset([bubbleml_path]).batch([0, 1], pin_memory=True)
+    pinned = batch.pin_memory()
+    for windows, pinned_windows in (
+        (batch.input, pinned.input),
+        (batch.target, pinned.target),
+    ):
+        for name, tensor in windows.fields.items():
+            assert tensor.is_pinned()
+            assert pinned_windows.fields[name].data_ptr() == tensor.data_ptr()
+
+
+def test_a_data_loader_over_batches_gives_each_batch_once(bubbleml_path: Path) -> None:
+    dataset = FlashXInMemoryForecastDataset(
+        [bubbleml_path, bubbleml_path], FIELD_NAMES, 1, 1
+    )
+    loader = DataLoader(
+        FlashXForecastBatches(dataset, CONFIG_KEYS),
+        sampler=BatchSampler(SequentialSampler(dataset), batch_size=3, drop_last=False),
+        batch_size=None,
+    )
+    batches = list(loader)
+    assert [batch.batch_size for batch in batches] == [3, 1]
+    for batch, indices in zip(batches, ([0, 1, 2], [3]), strict=True):
+        _assert_batches_equal(batch, _collated(dataset, indices, CONFIG_KEYS))
+
+
+def test_a_batch_needs_an_index(bubbleml_path: Path) -> None:
+    with pytest.raises(ValueError, match="at least one index"):
+        _dataset([bubbleml_path]).batch([])
+
+
+@pytest.mark.parametrize("source", ["disk", "in memory", "kept quantized"])
+def test_a_quantized_batch_decodes_to_the_batch(
+    bubbleml_path: Path, quantized_copy: Path, source: str
+) -> None:
+    dataset = _dataset_from(source, bubbleml_path, quantized_copy)
+    _assert_batches_equal(
+        dataset.quantized_batch([1, 0], CONFIG_KEYS).decode(),
+        dataset.batch([1, 0], CONFIG_KEYS),
+    )
+
+
+def test_a_quantized_batch_holds_the_levels_of_quantized_files(
+    bubbleml_path: Path, quantized_copy: Path
+) -> None:
+    kept = _dataset_from("kept quantized", bubbleml_path, quantized_copy)
+    values = _dataset_from("in memory", bubbleml_path, quantized_copy)
+    for windows in _windows(kept.quantized_batch([0, 1])):
+        for frames in windows.values():
+            assert isinstance(frames, QuantizedFrames)
+            assert frames.levels.dtype == torch.uint16
+            assert frames.shape[0] == 2
+    for windows in _windows(values.quantized_batch([0, 1])):
+        assert all(isinstance(frames, torch.Tensor) for frames in windows.values())
+
+
+def _windows(batch: QuantizedForecastBatch) -> tuple[dict[str, Frames], ...]:
+    return batch.input, batch.target
+
+
+@pytest.fixture
+def coarse_copy(bubbleml_path: Path, tmp_path: Path) -> Path:
+    case = read_bubbleml(bubbleml_path)
+    return case.to_bubbleml(tmp_path / "16-bit-coarse.hdf5", QuantizeConfig(16))
+
+
+@pytest.mark.parametrize("other_file", ["values", "blocks of 16"])
+def test_a_field_not_quantized_alike_in_every_window_is_decoded_into_the_batch(
+    bubbleml_path: Path, quantized_copy: Path, coarse_copy: Path, other_file: str
+) -> None:
+    other = bubbleml_path if other_file == "values" else coarse_copy
+    dataset = FlashXInMemoryForecastDataset(
+        [quantized_copy, other], ALL_FIELD_NAMES, 1, 1, keep_quantized=True
+    )
+    # the first file holds windows 0 and 1
+    mixed = dataset.quantized_batch([0, 2])
+    for windows in _windows(mixed):
+        assert all(isinstance(frames, torch.Tensor) for frames in windows.values())
+    _assert_batches_equal(mixed.decode(), dataset.batch([0, 2]))
+
+
+def test_a_quantized_batch_read_in_a_worker_is_in_shared_memory(
+    bubbleml_path: Path, quantized_copy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dataset = _dataset_from("kept quantized", bubbleml_path, quantized_copy)
+    monkeypatch.setattr(flashx_dataset, "get_worker_info", lambda: object())
+    for windows in _windows(dataset.quantized_batch([0, 1])):
+        for frames in windows.values():
+            assert isinstance(frames, QuantizedFrames)
+            assert all(
+                tensor.untyped_storage().is_shared() for tensor in frames.tensors
+            )
+
+
+def test_a_data_loader_can_give_batches_still_quantized(
+    bubbleml_path: Path, quantized_copy: Path
+) -> None:
+    dataset = _dataset_from("kept quantized", bubbleml_path, quantized_copy)
+    loader = DataLoader(
+        FlashXForecastBatches(dataset, CONFIG_KEYS, decode=False),
+        sampler=BatchSampler(SequentialSampler(dataset), batch_size=2, drop_last=False),
+        batch_size=None,
+    )
+    (batch,) = list(loader)
+    assert isinstance(batch, QuantizedForecastBatch)
+    _assert_batches_equal(batch.decode(), dataset.batch([0, 1], CONFIG_KEYS))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_a_quantized_batch_copied_to_a_gpu_decodes_there(
+    bubbleml_path: Path, quantized_copy: Path
+) -> None:
+    dataset = _dataset_from("kept quantized", bubbleml_path, quantized_copy)
+    quantized = dataset.quantized_batch([1, 0], CONFIG_KEYS, pin_memory=True)
+    on_gpu = quantized.to(torch.device("cuda"), non_blocking=True).decode()
+    expected = dataset.batch([1, 0], CONFIG_KEYS)
+    for windows, expected_windows in (
+        (on_gpu.input, expected.input),
+        (on_gpu.target, expected.target),
+    ):
+        assert windows.device == torch.device("cuda")
+        for name, tensor in expected_windows.fields.items():
+            assert windows.fields[name].is_cuda
+            torch.testing.assert_close(windows.fields[name].cpu(), tensor)

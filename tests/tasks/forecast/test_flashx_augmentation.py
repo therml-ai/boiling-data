@@ -196,6 +196,13 @@ def test_flipping_twice_restores_the_batch() -> None:
     assert twice.input.configs == batch.input.configs
 
 
+def test_flips_build_no_autograd_graph() -> None:
+    batch = _batch(_config())
+    batch.input.fields["velx"].requires_grad_(True)
+    flipped = _always_flip()(batch)
+    assert not flipped.input.fields["velx"].requires_grad
+
+
 def test_a_seeded_generator_makes_the_flips_reproducible() -> None:
     batch = _batch(*[_config() for _ in range(8)])
     results = [
